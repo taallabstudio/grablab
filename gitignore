@@ -1,0 +1,12 @@
+# build output
+/target
+/dist
+/installer-output
+
+# personal / large files
+*.mp3
+*.wav
+*.flac
+*.m4a
+*.log
+.DS_Store

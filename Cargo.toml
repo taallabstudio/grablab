@@ -1,0 +1,43 @@
+[package]
+name = "keybpm"
+version = "0.2.0"
+edition = "2021"
+
+[[bin]]
+name = "GrabLab"
+path = "src/main.rs"
+
+[dependencies]
+symphonia = { version = "0.5", features = ["all"] }
+rustfft = "6"
+eframe = "0.29"
+rfd = "0.14"
+rodio = { version = "0.19", default-features = false }
+ureq = "2"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(any(windows, target_os = "macos"))'.dependencies]
+drag = "2" # drag files out of the window into a DAW
+
+[build-dependencies]
+embed-resource = "2"
+
+[profile.release]
+opt-level = 3
+lto = true
+
+# Installer settings for `cargo packager` (https://github.com/crabnebula-dev/cargo-packager)
+[package.metadata.packager]
+product-name = "Grab Lab"
+identifier = "com.taallab.grablab"
+publisher = "Taal Lab"
+description = "Grab Lab: key and BPM analyzer with a YouTube Music downloader (by Taal Lab)"
+icons = ["assets/icon.ico", "assets/icon.icns", "assets/icon.png"]
+out-dir = "dist"
+formats = ["nsis"]
+binaries = [{ path = "GrabLab", main = true }]
+
+[package.metadata.packager.nsis]
+installer-mode = "currentUser"
