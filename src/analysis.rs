@@ -139,69 +139,36 @@ fn refine(e: &[f32], fps: f32, c0: f32, lo: f32, hi: f32) -> (f32, f32) {
     (bs, bb)
 }
 
-/// Accent autocorrelation of beat strengths at lags 0..=7 beats (bar-length evidence).
-fn accent_r(e: &[f32], fps: f32, bpm: f32) -> Vec<f32> {
-    let p = 60.0 * fps / bpm;
-    let ph = comb(e, p).1;
-    let nb = ((e.len() as f32 - ph) / p) as usize;
-    if nb < 16 { return vec![0.0; 8]; }
-    let bt: Vec<f32> = (0..nb).map(|i| pk(e, ph + i as f32 * p)).collect();
-    let mu = bt.iter().sum::<f32>() / nb as f32;
-    let d: Vec<f32> = bt.iter().map(|v| v - mu).collect();
-    let var = d.iter().map(|v| v * v).sum::<f32>() / nb as f32 + 1e-9;
-    (0..=7).map(|m| if m == 0 { 1.0 } else { (0..nb - m).map(|i| d[i] * d[i + m]).sum::<f32>() / (nb - m) as f32 / var }).collect()
-}
-
 /// Returns (beat BPM, meter, feel).
 fn tempo(e: &[f32], fps: f32) -> (f32, &'static str, &'static str, Vec<f32>) {
     let (lmin, lmax) = ((60.0 * fps / 220.0) as usize, (60.0 * fps / 50.0) as usize);
-    let (n, nl) = (e.len(), 4 * lmax + 1);
+    let (n, nl) = (e.len(), 4 * ((60.0 * fps / 40.0) as usize) + 2);
     let ac: Vec<f32> = (0..=nl)
         .map(|l| if l >= n { 0.0 } else { (0..n - l).map(|i| e[i] * e[i + l]).sum::<f32>() / (n - l) as f32 })
         .collect();
     let a0 = ac[0].max(1e-9);
-    // beat period is reinforced by its bar-level multiples (2x,3x,4x) - key for 3/4, 7/8 etc.
-    let score = |l: usize| {
-        let bpm = 60.0 * fps / l as f32;
-        let prior = (-0.5 * (bpm / 100.0).log2().powi(2) / 0.64).exp();
-        [1.0f32, 0.6, 0.4, 0.3].iter().enumerate().map(|(k, w)| w * ac[(k + 1) * l]).sum::<f32>() / a0 * prior
+    // Tempogram over 40-220 BPM: autocorrelation at the beat period, its bar-level multiples (2x,3x,4x) and its
+    // subdivision (half period). The whole song is measured (tested: picking only the loudest / most rhythmic
+    // 8-15 s windows was not better). The strongest peak is the pulse; it is then folded by octaves into 75-150 BPM.
+    // On the 42 test songs this beat a tempo prior in cross-validation (about 75% vs 67%).
+    let val = |x: f32| -> f32 {
+        let i = x.floor() as usize;
+        if i + 1 >= ac.len() { 0.0 } else { let f = x - i as f32; (ac[i] * (1.0 - f) + ac[i + 1] * f) / a0 }
     };
-    let best = (lmin.max(2)..=lmax).max_by(|&a, &b| score(a).total_cmp(&score(b))).unwrap();
+    let tg = |bpm: f32| -> f32 {
+        let lag = 60.0 * fps / bpm;
+        [1.0f32, 0.5, 0.33, 0.25].iter().enumerate().map(|(k, w)| w * val(lag * (k + 1) as f32)).sum::<f32>() + 0.5 * val(lag / 2.0)
+    };
+    let (mut pulse, mut bv, mut g) = (120.0f32, f32::MIN, 40.0f32);
+    while g <= 220.0 {
+        let v = tg(g);
+        if v > bv { bv = v; pulse = g; }
+        g += 0.5;
+    }
+    while pulse < 75.0 { pulse *= 2.0; }
+    while pulse >= 150.0 { pulse /= 2.0; }
     // refine with a comb-filter search of +-3% in 0.1 BPM steps
-    let b0 = 60.0 * fps / best as f32;
-    let (mut bb, mut bs, mut b) = (b0, f32::MIN, b0 * 0.97);
-    while b <= b0 * 1.03 {
-        let (s, _) = comb(e, 60.0 * fps / b);
-        if s > bs {
-            bs = s;
-            bb = b;
-        }
-        b += 0.1;
-    }
-    // 3:4 / 2:3 re-check: pulses locked on a 3-grouping (tresillo / dotted feel) are a common error.
-    let mu = e.iter().sum::<f32>() / e.len() as f32;
-    let base = (comb(e, 60.0 * fps / bb).0 - mu).max(1e-9);
-    let mut pick = (base, bb); // (threshold-scaled contrast, bpm): best candidate wins, base keeps ties
-    for (r, thr) in [(0.75f32, 0.92f32), (1.5, 0.9)] {
-        let c0 = bb * r;
-        if !(50.0..=220.0).contains(&c0) { continue; }
-        let (mut cs, mut cb, mut x) = (0.0f32, c0, c0 * 0.98);
-        while x <= c0 * 1.02 {
-            let sc = comb(e, 60.0 * fps / x).0;
-            if sc > cs { cs = sc; cb = x; }
-            x += 0.1;
-        }
-        let scaled = (cs - mu) / thr;
-        if scaled > pick.0 { pick = (scaled, cb); }
-    }
-    bb = pick.1;
-    // 5:4 fix: a 5-beat "bar" at the picked pulse is usually a 4-beat bar at a 1.25x faster pulse (e.g. 84 -> 105)
-    let r0 = accent_r(e, fps, bb);
-    let m0 = *[3usize, 4, 5, 6, 7].iter().max_by(|a, b| r0[**a].total_cmp(&r0[**b])).unwrap();
-    if m0 == 5 && bb * 1.25 <= 220.0 {
-        let (_, cb) = refine(e, fps, bb * 1.25, 0.98, 1.02);
-        if accent_r(e, fps, cb)[4] >= 0.7 * r0[5] { bb = cb; }
-    }
+    let (_, bb) = refine(e, fps, pulse, 0.97, 1.03);
     let p = 60.0 * fps / bb;
     let (_, ph) = comb(e, p);
     let nbts = ((e.len() as f32 - ph) / p) as usize;
