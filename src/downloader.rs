@@ -160,6 +160,41 @@ pub fn video_id(input: &str) -> Option<String> {
     }
     None
 }
+/// The playlist id in a link (`list=...`), if any.
+fn list_id(s: &str) -> Option<String> {
+    let p = s.find("list=")?;
+    let id: String = s[p + 5..].chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect();
+    if id.is_empty() { None } else { Some(id) }
+}
+/// A playlist / album link: it contains `list=` (a normal song link has none). YouTube's auto-generated "Mix"
+/// lists (list=RD...) are endless, so a song link carrying one is still treated as a single song.
+pub fn is_playlist(input: &str) -> bool {
+    let s = input.trim();
+    if !s.starts_with("http") { return false; }
+    match list_id(s) { Some(id) => !id.starts_with("RD"), None => s.contains("/browse/MPRE") }
+}
+/// "Album - Jailer 2 (Original Motion Picture Soundtrack)" -> "Jailer 2 (Original Motion Picture Soundtrack)"
+fn clean_title(t: &str) -> String {
+    let t = t.trim();
+    for p in ["album - ", "single - ", "ep - "] {
+        if t.len() > p.len() && t.is_char_boundary(p.len()) && t[..p.len()].to_lowercase() == p { return t[p.len()..].trim().to_string(); }
+    }
+    t.to_string()
+}
+/// A folder name that is valid on Windows, macOS and Linux.
+fn safe_dir(t: &str) -> String {
+    let s: String = t.chars().map(|c| if "<>:\"/\\|?*".contains(c) || c.is_control() { '_' } else { c }).collect();
+    let s = s.trim().trim_end_matches('.').trim().to_string();
+    if s.is_empty() { "Playlist".to_string() } else { s.chars().take(120).collect() }
+}
+/// (playlist title, number of tracks) without downloading anything.
+fn playlist_info(td: &Path, target: &str) -> Option<(String, usize)> {
+    let o = hidden(Command::new(td.join(exe("yt-dlp"))).args(["--flat-playlist", "--playlist-items", "1", "--encoding", "utf-8", "--print", "%(playlist_title|)s|||%(playlist_count,n_entries|0)s"]).arg(target).env("PATH", tool_path_env(td))).output().ok()?;
+    let out = String::from_utf8_lossy(&o.stdout).to_string();
+    let (t, n) = out.lines().next()?.split_once("|||")?;
+    if t.trim().is_empty() { return None; }
+    Some((t.trim().to_string(), n.trim().parse().unwrap_or(0)))
+}
 fn lookup_id(td: &Path, target: &str) -> Option<String> {
     let o = hidden(Command::new(td.join(exe("yt-dlp"))).args(["--no-playlist", "--skip-download", "--encoding", "utf-8", "--print", "id"]).arg(target).env("PATH", tool_path_env(td))).output().ok()?;
     String::from_utf8_lossy(&o.stdout).lines().next().map(|l| l.trim().to_string()).filter(|l| l.len() == 11)
@@ -168,52 +203,94 @@ fn lookup_id(td: &Path, target: &str) -> Option<String> {
 fn resolve(p: &str, dir: &Path) -> PathBuf {
     let pb = PathBuf::from(p);
     if pb.exists() { return pb; }
-    fs::read_dir(dir).ok()
-        .and_then(|rd| rd.flatten().filter(|e| e.path().extension().map_or(false, |x| x == "mp3")).max_by_key(|e| e.metadata().and_then(|m| m.modified()).ok()).map(|e| e.path()))
-        .unwrap_or(pb)
+    let mut dirs = vec![dir.to_path_buf()]; // newest mp3 in the folder or in its album sub-folders
+    if let Ok(rd) = fs::read_dir(dir) { dirs.extend(rd.flatten().map(|e| e.path()).filter(|p| p.is_dir())); }
+    let mut files: Vec<PathBuf> = vec![];
+    for d in dirs { if let Ok(rd) = fs::read_dir(d) { files.extend(rd.flatten().map(|e| e.path()).filter(|p| p.extension().map_or(false, |x| x == "mp3"))); } }
+    files.into_iter().max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok()).unwrap_or(pb)
 }
 
 /// `input` = a YouTube / YouTube Music link, or plain text (searches, takes the first hit).
 /// `known` = video ids already in the library: those are not downloaded again (Msg::Duplicate).
 pub fn download(input: &str, emit: &dyn Fn(Msg), known: &HashSet<String>, out_dir: &Path) {
-    let mut id = video_id(input);
+    let playlist = is_playlist(input);
+    let mut id = if playlist { None } else { video_id(input) };
     if let Some(i) = &id { if known.contains(i) { return emit(Msg::Duplicate(i.clone())); } }
     let td = match ensure_tools(emit) { Ok(t) => t, Err(e) => return emit(Msg::Err(e)) };
     let out = out_dir.to_path_buf();
     let _ = fs::create_dir_all(&out);
-    let target = if input.starts_with("http") { input.to_string() } else { format!("ytsearch1:{input}") };
-    if id.is_none() {
+    let target = if playlist {
+        match list_id(input) { Some(l) => format!("https://www.youtube.com/playlist?list={l}"), None => input.trim().to_string() }
+    } else if input.starts_with("http") { input.to_string() } else { format!("ytsearch1:{input}") };
+    if id.is_none() && !playlist {
         emit(Msg::Status("Looking up the song…".into()));
         id = lookup_id(&td, &target);
         if let Some(i) = &id { if known.contains(i) { return emit(Msg::Duplicate(i.clone())); } }
     }
+    let mut folder: Option<PathBuf> = None; // playlists / albums get their own folder, named after the playlist
+    if playlist {
+        emit(Msg::Status("Reading the playlist…".into()));
+        if let Some((title, n)) = playlist_info(&td, &target) {
+            let name = safe_dir(&clean_title(&title));
+            emit(Msg::Status(if n > 0 { format!("{name} ({n} tracks)") } else { name.clone() }));
+            let dir = out.join(&name);
+            let _ = fs::create_dir_all(&dir);
+            folder = Some(dir);
+        }
+    }
     emit(Msg::Status("Downloading…".into()));
     let mut cmd = Command::new(td.join(exe("yt-dlp")));
-    cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0", "--embed-metadata", "--no-playlist", "--encoding", "utf-8", "--windows-filenames", "--newline", "--progress",
+    cmd.args(["-x", "--audio-format", "mp3", "--audio-quality", "0", "--embed-metadata", "--encoding", "utf-8", "--windows-filenames", "--newline", "--progress",
         "--progress-template", "download:PROG %(progress._percent_str)s",
-        "--print", "after_move:META%(artist,uploader|)s|||%(track,title|)s|||%(album|)s|||%(filepath)s|||%(id)s|||%(webpage_url)s"]);
+        "--print", "before_dl:ITEM%(playlist_index|)s|||%(n_entries|)s|||%(title|)s",
+        "--print", "after_move:META%(artist,uploader|)s|||%(track,title|)s|||%(album,playlist_title|)s|||%(filepath)s|||%(id)s|||%(webpage_url)s"]);
     if td.join(exe("ffmpeg")).exists() { cmd.arg("--ffmpeg-location").arg(&td); }
+    // albums: every track of the playlist, skipping songs that are already in the library
+    let archive = if playlist {
+        let p = data_dir().join(format!("archive_{}.txt", std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos())));
+        let _ = fs::write(&p, known.iter().map(|i| format!("youtube {i}\n")).collect::<String>());
+        cmd.arg("--download-archive").arg(&p);
+        Some(p)
+    } else { None };
+    cmd.arg(if playlist { "--yes-playlist" } else { "--no-playlist" });
     cmd.env("PATH", tool_path_env(&td)).env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
-    cmd.arg("-o").arg(out.join("%(title)s.%(ext)s")).arg(&target).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let tpl = match &folder {
+        Some(dir) => format!("{}/%(title)s.%(ext)s", dir.to_string_lossy().replace('%', "%%")),
+        None if playlist => format!("{}/%(playlist_title|Playlist)s/%(title)s.%(ext)s", out.to_string_lossy().replace('%', "%%")),
+        None => format!("{}/%(title)s.%(ext)s", out.to_string_lossy().replace('%', "%%")),
+    };
+    cmd.arg("-o").arg(tpl).arg(&target).stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = match hidden(&mut cmd).spawn() { Ok(c) => c, Err(e) => return emit(Msg::Err(e.to_string())) };
     let err = child.stderr.take().map(|s| std::thread::spawn(move || BufReader::new(s).lines().flatten().last().unwrap_or_default()));
-    let mut done = false;
+    let (mut done, mut cur) = (false, (1usize, 1usize));
     if let Some(so) = child.stdout.take() {
         for line in BufReader::new(so).lines().flatten() {
             if let Some(p) = line.strip_prefix("PROG ") {
-                if let Ok(v) = p.trim().trim_end_matches('%').trim().parse::<f32>() { emit(Msg::Progress(v / 100.0)); }
+                if let Ok(v) = p.trim().trim_end_matches('%').trim().parse::<f32>() {
+                    let (i, n) = cur;
+                    emit(Msg::Progress(if n > 1 { ((i.max(1) - 1) as f32 + v / 100.0) / n as f32 } else { v / 100.0 }));
+                }
+            } else if let Some(m) = line.strip_prefix("ITEM") {
+                let f: Vec<&str> = m.split("|||").collect();
+                if f.len() == 3 {
+                    if let (Ok(i), Ok(n)) = (f[0].trim().parse::<usize>(), f[1].trim().parse::<usize>()) {
+                        cur = (i, n);
+                        emit(Msg::Status(format!("Track {i} of {n}: {}", f[2].trim())));
+                    }
+                }
             } else if let Some(m) = line.strip_prefix("META") {
                 let f: Vec<&str> = m.split("|||").collect();
                 if f.len() == 6 {
                     done = true;
-                    emit(Msg::Done(Track { artist: f[0].into(), title: f[1].into(), album: f[2].into(), path: resolve(f[3].trim(), &out), id: f[4].trim().into(), url: f[5].trim().into() }));
+                    emit(Msg::Done(Track { artist: f[0].into(), title: f[1].into(), album: clean_title(f[2]), path: resolve(f[3].trim(), &out), id: f[4].trim().into(), url: f[5].trim().into() }));
                 }
             }
         }
     }
     let _ = child.wait();
+    if let Some(a) = &archive { let _ = fs::remove_file(a); }
     if !done {
         let e = err.and_then(|h| h.join().ok()).unwrap_or_default();
-        emit(Msg::Err(if e.is_empty() { "yt-dlp failed".into() } else { e }));
+        emit(Msg::Err(if e.is_empty() { if playlist { "Nothing new to download: every track is already in your library".into() } else { "yt-dlp failed".into() } } else { e }));
     }
 }
