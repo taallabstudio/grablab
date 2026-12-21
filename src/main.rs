@@ -23,7 +23,7 @@ struct Act { play: Option<usize>, sel: Option<(usize, f32)>, copy: Option<(usize
 #[derive(PartialEq, Clone, Copy)]
 enum JobState { Queued, Active, Done, Dup, Failed }
 /// One link in the download queue (several can be queued while others download).
-struct DlJob { label: String, input: String, vid: Option<String>, state: JobState, prog: f32, status: String, rx: Option<mpsc::Receiver<downloader::Msg>> }
+struct DlJob { label: String, input: String, vid: Option<String>, is_pl: bool, count: usize, state: JobState, prog: f32, status: String, rx: Option<mpsc::Receiver<downloader::Msg>> }
 const MAX_PARALLEL: usize = 2;
 
 struct App {
@@ -37,6 +37,7 @@ struct App {
     copied: Option<(usize, f64, i32)>, // (row id, time, bpm)
     tab: usize, // 0 = Studio (0/1), 2 = Library, 3 = Settings
     dl_url: String, dl_jobs: Vec<DlJob>, session_ids: std::collections::HashSet<String>,
+    drag_latch: bool, own_drag: Option<(PathBuf, f64)>,
     lib: Vec<library::Entry>, q: String, sort: usize, desc: bool, key_f: String, bmin: f32, bmax: f32,
     settings: library::Settings, up_status: String, updating: bool, up_rx: Option<mpsc::Receiver<String>>,
     mode_f: usize, lib_drag: Option<String>,
@@ -56,7 +57,7 @@ impl App {
                 ctx.request_repaint();
             });
         }
-        App { rows: vec![], next_id: 0, jobs: jtx, rx: rrx, audio: None, sink: None, playing: None, copied: None, tab: 0, dl_url: String::new(), dl_jobs: vec![], session_ids: Default::default(), lib: library::load(), q: String::new(), sort: 0, desc: false, key_f: String::new(), bmin: 0.0, bmax: 300.0, settings: library::load_settings(), up_status: String::new(), updating: false, up_rx: None, mode_f: 0, lib_drag: None }
+        App { rows: vec![], next_id: 0, jobs: jtx, rx: rrx, audio: None, sink: None, playing: None, copied: None, tab: 0, dl_url: String::new(), dl_jobs: vec![], session_ids: Default::default(), drag_latch: false, own_drag: None, lib: library::load(), q: String::new(), sort: 0, desc: false, key_f: String::new(), bmin: 0.0, bmax: 300.0, settings: library::load_settings(), up_status: String::new(), updating: false, up_rx: None, mode_f: 0, lib_drag: None }
     }
 
     fn add(&mut self, paths: Vec<PathBuf>) {
@@ -106,8 +107,9 @@ impl App {
         self.dl_url.clear();
         for input in items {
             if self.dl_jobs.iter().any(|j| j.input == input && matches!(j.state, JobState::Queued | JobState::Active)) { continue; }
-            let vid = downloader::video_id(&input);
-            self.dl_jobs.push(DlJob { label: trunc(&input, 60), input, vid, state: JobState::Queued, prog: 0.0, status: "Waiting in queue…".into(), rx: None });
+            let is_pl = downloader::is_playlist(&input);
+            let vid = if is_pl { None } else { downloader::video_id(&input) };
+            self.dl_jobs.push(DlJob { label: trunc(&input, 60), input, vid, is_pl, count: 0, state: JobState::Queued, prog: 0.0, status: "Waiting in queue…".into(), rx: None });
         }
         self.pump(ctx);
     }
@@ -151,11 +153,15 @@ impl App {
     fn settings_ui(&mut self, ui: &mut egui::Ui) {
         let dir = self.out_dir();
         egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
-            ui.set_max_width(680.0);
+            let cw = ui.available_width().min(680.0);
+            let pad = ((ui.available_width() - cw) / 2.0).max(0.0);
+            ui.horizontal_top(|ui| { ui.add_space(pad); ui.vertical(|ui| { ui.set_width(cw);
             ui.spacing_mut().item_spacing = vec2(8.0, 10.0);
             ui.add_space(6.0);
-            ui.label(RichText::new("Settings").size(30.0).strong().color(INK));
-            ui.label(RichText::new("Tools, downloads and file naming").size(14.0).color(MUTED));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Settings").size(30.0).strong().color(INK));
+                ui.label(RichText::new("Tools, downloads and file naming").size(14.0).color(MUTED));
+            });
             ui.add_space(10.0);
             let (mut changed, mut check_now, mut new_dir) = (false, false, None::<String>);
             card(ui, "UPDATES", |ui| {
@@ -192,6 +198,7 @@ impl App {
             if let Some(d) = new_dir { self.settings.download_dir = d; changed = true; }
             if changed { library::save_settings(&self.settings); }
             if check_now { self.start_update(ui.ctx().clone()); }
+            }); });
         });
     }
 
@@ -199,8 +206,10 @@ impl App {
         let ctx = ui.ctx().clone();
         let mut submit = false;
         ui.allocate_ui_with_layout(vec2(w, 44.0), egui::Layout::left_to_right(egui::Align::Center), |ui| {
-            let resp = ui.add(egui::TextEdit::multiline(&mut self.dl_url).hint_text("Paste YouTube Music link(s) or type a song name").desired_rows(1).desired_width(w - 142.0).margin(vec2(12.0, 10.0)));
+            let resp = ui.add(egui::TextEdit::multiline(&mut self.dl_url).hint_text("Paste a YouTube Music song or album link, or type a song name").desired_rows(1).desired_width(w - 142.0).margin(vec2(12.0, 10.0)));
             if resp.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter) && !i.modifiers.shift) { submit = true; }
+            // a pasted link starts downloading right away
+            if resp.has_focus() && self.dl_url.contains("http") && ui.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::Paste(_)))) { submit = true; }
             ui.add_space(6.0);
             if pill(ui, "Download", true, !self.dl_url.trim().is_empty()) { submit = true; }
         });
@@ -369,6 +378,22 @@ impl App {
         }
         s
     }
+}
+
+/// Is the left mouse button physically held down? (egui's own state can be stale after an OS drag)
+#[cfg(windows)]
+fn left_down(_ctx: &egui::Context) -> bool {
+    #[link(name = "user32")]
+    extern "system" { fn GetAsyncKeyState(v: i32) -> i16; }
+    unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 }
+}
+#[cfg(not(windows))]
+fn left_down(ctx: &egui::Context) -> bool { ctx.input(|i| i.pointer.primary_down()) }
+#[cfg(windows)]
+fn release_mouse_capture() {
+    #[link(name = "user32")]
+    extern "system" { fn ReleaseCapture() -> i32; }
+    unsafe { ReleaseCapture(); }
 }
 
 /// Links to download: every http(s) link in the text, or the whole text as one song-name search.
@@ -551,7 +576,7 @@ fn draw_row(ui: &mut egui::Ui, row: &Row, w: f32, on: bool, act: &mut Act, copie
             name(-10.0);
             p.text(pos2(l + 116.0, cy + 14.0), Align2::LEFT_CENTER, trunc(e, 70), FontId::proportional(14.0), Color32::from_rgb(255, 59, 48));
         }
-        RowState::Done(a, sel) if w < 680.0 => { // compact card (phone / narrow window)
+        RowState::Done(a, sel) if w < 520.0 => { // compact card (phone / narrow window)
             let br = Rect::from_center_size(pos2(l + 40.0, cy), vec2(48.0, 48.0));
             let pr = ui.interact(br, ui.id().with(("play", row.id)), Sense::click());
             p.rect_filled(br, 14.0, if pr.hovered() { LINE } else { CHIP });
@@ -605,19 +630,30 @@ fn draw_row(ui: &mut egui::Ui, row: &Row, w: f32, on: bool, act: &mut Act, copie
                 p.add(Shape::convex_polygon(vec![bc + vec2(-7.0, -11.0), bc + vec2(-7.0, 11.0), bc + vec2(11.0, 0.0)], INK, Stroke::NONE));
             }
             if pr.clicked() { act.play = Some(row.id); }
-            for x in [100.0, 290.0, 560.0] {
-                p.line_segment([pos2(l + x, cy - 34.0), pos2(l + x, cy + 34.0)], Stroke::new(1.0_f32, LINE));
+
+            // Layout: [play] | title + duration | BPM block | KEY block. The two blocks are anchored to the right edge,
+            // so the key always sits right beside the BPM and the title gets whatever space is left.
+            let (key_name, key_cam) = &a.alts[row.key_sel];
+            let kg = p.layout_no_wrap(key_name.clone(), FontId::proportional(24.0), Color32::WHITE);
+            let key_badge_w = kg.size().x + 28.0;
+            let key_w = key_badge_w.max(3.0 * 42.0);
+            let key_l = r.right() - 22.0 - key_w;
+            let bpm_l = key_l - 26.0 - 120.0;
+            let tw = (bpm_l - 22.0 - (l + 116.0)).max(60.0);
+            for x in [l + 100.0, bpm_l - 13.0, key_l - 13.0] {
+                p.line_segment([pos2(x, cy - 34.0), pos2(x, cy + 34.0)], Stroke::new(1.0_f32, LINE));
             }
-            name(-10.0);
+            p.text(pos2(l + 116.0, cy - 10.0), Align2::LEFT_CENTER, trunc(&row.name, ((tw / 8.4) as usize).max(6)), FontId::proportional(17.0), INK);
             p.text(pos2(l + 116.0, cy + 14.0), Align2::LEFT_CENTER, mmss(a.duration), FontId::proportional(14.0), MUTED);
-            let dr = ui.interact(Rect::from_min_max(pos2(l + 108.0, cy - 30.0), pos2(l + 284.0, cy + 30.0)), ui.id().with(("drag", row.id)), Sense::click_and_drag());
+            let dr = ui.interact(Rect::from_min_size(pos2(l + 108.0, cy - 30.0), vec2(tw + 8.0, 60.0)), ui.id().with(("drag", row.id)), Sense::click_and_drag());
             if dr.hovered() { ui.ctx().set_cursor_icon(egui::CursorIcon::Grab); }
             if drag_trigger(ui, &dr) { act.drag = Some(row.path.clone()); }
             dr.on_hover_text("Drag into your DAW");
-            // BPM + clickable alternatives (octave 2:1 and triplet/dotted 3:2 relations)
-            p.text(pos2(l + 310.0, cy - 44.0), Align2::LEFT_CENTER, "BPM", FontId::proportional(13.0), INK);
+
+            // BPM badge (click = copy) + tempo choices
+            p.text(pos2(bpm_l, cy - 44.0), Align2::LEFT_CENTER, "BPM", FontId::proportional(13.0), INK);
             let g = p.layout_no_wrap(format!("{}", sel.round() as i32), FontId::proportional(34.0), Color32::WHITE);
-            let gp = pos2(l + 320.0, cy - 32.0);
+            let gp = pos2(bpm_l + 10.0, cy - 32.0);
             let bb = Rect::from_min_size(gp, g.size()).expand2(vec2(10.0, 3.0));
             let rs = ui.interact(bb, ui.id().with(("bpm", row.id)), Sense::click());
             let hv = ui.ctx().animate_bool_with_time(ui.id().with(("hv", row.id)), rs.hovered(), 0.12);
@@ -634,19 +670,23 @@ fn draw_row(ui: &mut egui::Ui, row: &Row, w: f32, on: bool, act: &mut Act, copie
             let mut vals: Vec<f32> = a.bpms.clone();
             vals.sort_by(|x, y| x.total_cmp(y));
             for (i, v) in vals.iter().enumerate() {
-                let cr = Rect::from_center_size(pos2(l + 324.0 + i as f32 * 36.0, cy + 36.0), vec2(33.0, 20.0));
+                let cr = Rect::from_center_size(pos2(bpm_l + 17.0 + i as f32 * 36.0, cy + 36.0), vec2(33.0, 20.0));
                 let chosen = (v - sel).abs() < 0.01;
                 let rs = ui.interact(cr, ui.id().with(("chip", row.id, i)), Sense::click());
                 p.rect_filled(cr, 10.0, if chosen { ACCENT } else if rs.hovered() { LINE } else { CHIP });
                 p.text(cr.center(), Align2::CENTER_CENTER, format!("{}", v.round() as i32), FontId::proportional(12.0), if chosen { Color32::WHITE } else { INK });
                 if rs.clicked() { act.sel = Some((row.id, *v)); }
             }
-            p.text(pos2(l + 580.0, cy - 40.0), Align2::LEFT_CENTER, "KEY", FontId::proportional(13.0), INK);
-            p.text(pos2(l + 580.0, cy - 12.0), Align2::LEFT_CENTER, &a.alts[row.key_sel].0, FontId::proportional(20.0), INK);
-            p.text(pos2(l + 580.0, cy + 16.0), Align2::LEFT_CENTER, format!("Camelot {}", a.alts[row.key_sel].1), FontId::proportional(14.0), MUTED);
+
+            // KEY badge, styled like the BPM badge + key choices
+            p.text(pos2(key_l, cy - 44.0), Align2::LEFT_CENTER, "KEY", FontId::proportional(13.0), INK);
+            p.text(pos2(key_l + 36.0, cy - 44.0), Align2::LEFT_CENTER, key_cam, FontId::proportional(13.0), MUTED);
+            let kbr = Rect::from_min_size(pos2(key_l, bb.top()), vec2(key_badge_w, bb.height()));
+            p.rect_filled(kbr, 10.0, ACCENT);
+            p.galley(kbr.center() - kg.size() / 2.0, kg, Color32::WHITE);
             for (i, (kname, _)) in a.alts.iter().enumerate() {
                 let short = kname.replace(" major", "").replace(" minor", "m");
-                let cr = Rect::from_center_size(pos2(l + 598.0 + i as f32 * 42.0, cy + 44.0), vec2(38.0, 20.0));
+                let cr = Rect::from_center_size(pos2(key_l + 19.0 + i as f32 * 42.0, cy + 36.0), vec2(38.0, 20.0));
                 let rs = ui.interact(cr, ui.id().with(("key", row.id, i)), Sense::click());
                 p.rect_filled(cr, 10.0, if i == row.key_sel { ACCENT } else if rs.hovered() { LINE } else { CHIP });
                 p.text(cr.center(), Align2::CENTER_CENTER, short, FontId::proportional(12.0), if i == row.key_sel { Color32::WHITE } else { INK });
@@ -679,16 +719,23 @@ impl eframe::App for App {
         if let Some(rx) = &self.up_rx { while let Ok(m) = rx.try_recv() { if m == "\u{0}done" { self.updating = false; } else { self.up_status = m; } } }
         for j in self.dl_jobs.iter_mut() {
             let Some(rx) = &j.rx else { continue };
-            while let Ok(m) = rx.try_recv() {
-                match m {
-                    downloader::Msg::Status(s) => j.status = s,
-                    downloader::Msg::Progress(p) => { j.prog = p; j.status = format!("Downloading… {}%", (p * 100.0) as i32); }
-                    downloader::Msg::Done(t) => { j.state = JobState::Done; j.prog = 1.0; j.status = "Downloaded. Analyzing…".into(); j.label = trunc(&t.title, 60); got.push(t); finished = true; }
-                    downloader::Msg::Duplicate(id) => { j.state = JobState::Dup; j.status = "Already downloaded: showing the saved result".into(); dups.push(id); finished = true; }
-                    downloader::Msg::Err(e) => { j.state = JobState::Failed; j.status = format!("Error: {e}"); finished = true; }
+            loop {
+                match rx.try_recv() {
+                    Ok(downloader::Msg::Status(st)) => j.status = st,
+                    Ok(downloader::Msg::Progress(p)) => { j.prog = p; if !j.is_pl { j.status = format!("Downloading… {}%", (p * 100.0) as i32); } }
+                    Ok(downloader::Msg::Done(t)) => {
+                        j.count += 1;
+                        j.status = format!("Downloaded {}: {}", j.count, t.title);
+                        j.label = trunc(&(if j.is_pl && !t.album.is_empty() { t.album.clone() } else { t.title.clone() }), 60);
+                        got.push(t);
+                    }
+                    Ok(downloader::Msg::Duplicate(id)) => { j.state = JobState::Dup; dups.push(id); }
+                    Ok(downloader::Msg::Err(e)) => { j.state = JobState::Failed; j.status = format!("Error: {e}"); }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => { if j.state == JobState::Active { j.state = JobState::Done; } break; }
                 }
             }
-            if j.state != JobState::Active { j.rx = None; }
+            if j.state != JobState::Active { j.rx = None; finished = true; }
         }
         for id in dups { // same song again: show the saved scan instead of downloading
             if let Some(e) = self.lib.iter().find(|e| e.yt_id == id).cloned() {
@@ -703,6 +750,7 @@ impl eframe::App for App {
             self.rows[0].meta = Some((t.artist, t.title, t.album));
         }
         if finished { self.pump(ctx); }
+        self.dl_jobs.retain(|j| !matches!(j.state, JobState::Done | JobState::Dup)); // finished jobs disappear; failed ones stay so the error is visible
         match self.sink.as_ref().map(|s| s.empty()) {
             Some(true) => { self.sink = None; self.playing = None; }
             Some(false) => ctx.request_repaint_after(Duration::from_millis(250)),
@@ -711,6 +759,8 @@ impl eframe::App for App {
         let hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let now = ctx.input(|i| i.time);
         let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        let own = self.own_drag.clone(); // a song we dragged out must not be re-added if it lands back on our window
+        let dropped: Vec<PathBuf> = dropped.into_iter().filter(|p| own.as_ref().map_or(true, |(o, t)| !(o == p && now - *t < 60.0))).collect();
         if !dropped.is_empty() { self.add(dropped); }
         let (playing, paused) = (self.playing, self.sink.as_ref().map_or(true, |s| s.is_paused()));
         let (mut act, mut clear, mut export, mut pick) = (Act::default(), false, false, None::<Vec<PathBuf>>);
@@ -735,11 +785,10 @@ impl eframe::App for App {
         egui::CentralPanel::default().frame(egui::Frame::none().fill(BG)).show(ctx, |ui| {
             let (h, _) = ui.allocate_exact_size(vec2(ui.available_width(), 56.0), Sense::hover());
             let p = ui.painter().clone();
-            for (i, ht) in [14.0, 24.0, 32.0, 18.0].iter().enumerate() {
-                let x = h.left() + 32.0 + i as f32 * 8.0;
-                p.line_segment([pos2(x, h.center().y - ht / 2.0), pos2(x, h.center().y + ht / 2.0)], Stroke::new(3.0_f32, INK));
-            }
-            p.text(pos2(h.left() + 74.0, h.center().y), Align2::LEFT_CENTER, "GRAB LAB", FontId::proportional(24.0), INK);
+            let tg = p.layout_no_wrap("GRAB LAB".to_string(), FontId::proportional(24.0), INK);
+            let tw = tg.size().x;
+            p.galley(pos2(h.left() + 32.0, h.center().y - tg.size().y / 2.0), tg, INK);
+            p.text(pos2(h.left() + 32.0 + tw + 10.0, h.center().y + 5.0), Align2::LEFT_CENTER, "by Taal Lab", FontId::proportional(12.0), MUTED);
             if !self.rows.is_empty() {
                 for (i, lbl) in ["Export CSV", "Clear"].iter().enumerate() {
                     let br = Rect::from_center_size(pos2(h.right() - 150.0 + i as f32 * 100.0, h.center().y), vec2(if i == 0 { 100.0 } else { 70.0 }, 28.0));
@@ -816,12 +865,22 @@ impl eframe::App for App {
             }
         }
         if let Some(id) = act.play { self.toggle(id); }
+        let mouse_down = left_down(ctx);
+        if !mouse_down { self.drag_latch = false; }
         if act.drag.is_none() { act.drag = self.lib_drag.take(); } // drag from the Library tab
         #[cfg(any(windows, target_os = "macos"))]
         {
-            // drag the audio file out of the window into a DAW / Explorer / Finder
+            // drag the audio file out of the window into a DAW / Explorer / Finder.
+            // Only ONE OS drag per physical mouse press: egui can keep a stale "button down" state after an OS drag,
+            // which used to start the drag again and again and left the mouse stuck.
             if let Some(path) = act.drag.take() {
-                let _ = drag::start_drag(&*frame, drag::DragItem::Files(vec![PathBuf::from(path)]), drag::Image::Raw(include_bytes!("../assets/icon.png").to_vec()), |_, _| {}, drag::Options::default());
+                if mouse_down && !self.drag_latch {
+                    self.drag_latch = true;
+                    self.own_drag = Some((PathBuf::from(&path), now));
+                    let _ = drag::start_drag(&*frame, drag::DragItem::Files(vec![PathBuf::from(path)]), drag::Image::Raw(include_bytes!("../assets/icon.png").to_vec()), |_, _| {}, drag::Options::default());
+                    #[cfg(windows)]
+                    release_mouse_capture();
+                }
             }
         }
         #[cfg(not(any(windows, target_os = "macos")))]
