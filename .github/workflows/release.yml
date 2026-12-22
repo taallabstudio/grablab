@@ -38,9 +38,6 @@ jobs:
           - os: macos-latest
             formats: dmg
             label: macos-arm64
-          - os: macos-15-intel
-            formats: dmg
-            label: macos-x64
           - os: ubuntu-22.04
             formats: deb
             label: linux-x64
@@ -217,7 +214,7 @@ jobs:
               name="$(basename "$file")"
               case "$name" in
                 *.exe) platform="Windows x64" ;;
-                *.dmg) platform="macOS (Intel / Apple Silicon)" ;;
+                *.dmg) platform="macOS Apple Silicon" ;;
                 *.deb) platform="Linux x64 (Debian / Ubuntu)" ;;
                 *) continue ;;
               esac
@@ -243,7 +240,7 @@ jobs:
             echo "## Installation notes"
             echo
             echo "- Windows: run the `.exe` installer."
-            echo "- macOS: open the `.dmg` and move Grab Lab to Applications. The macOS build is not signed/notarized unless signing secrets are configured."
+            echo "- macOS: open the `.dmg` and move Grab Lab to Applications. The macOS Apple Silicon build is not signed/notarized unless signing secrets are configured."
             echo "- Linux: install the `.deb` with `sudo apt install ./GrabLab*.deb`."
             echo
             echo "## Build information"
