@@ -192,15 +192,21 @@ jobs:
           REPOSITORY: ${{ github.repository }}
         run: |
           PREVIOUS_TAG="$(git tag --list 'v*' --sort=-version:refname | grep -vx "$RELEASE_TAG" | head -n1 || true)"
+          TARGET_REF="$RELEASE_TAG"
+          # A workflow_dispatch release tag may not exist until the release action creates it.
+          if ! git rev-parse --verify --quiet "$TARGET_REF^{commit}" >/dev/null; then
+            TARGET_REF="HEAD"
+          fi
+
           if [[ -n "$PREVIOUS_TAG" ]]; then
-            RANGE="$PREVIOUS_TAG..$RELEASE_TAG"
+            RANGE="$PREVIOUS_TAG..$TARGET_REF"
             git log --pretty=format:'- %s (%h)' "$RANGE" > /tmp/commits.txt
             git diff --stat "$RANGE" > /tmp/stat.txt
             git diff --name-status "$RANGE" > /tmp/files.txt
           else
-            git log -n 30 --pretty=format:'- %s (%h)' HEAD > /tmp/commits.txt
-            git show --stat --oneline -1 > /tmp/stat.txt
-            git show --name-status --format='' -1 > /tmp/files.txt
+            git log -n 30 --pretty=format:'- %s (%h)' "$TARGET_REF" > /tmp/commits.txt
+            git show --stat --oneline "$TARGET_REF" > /tmp/stat.txt
+            git show --name-status --format='' "$TARGET_REF" > /tmp/files.txt
           fi
 
           {
