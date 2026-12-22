@@ -72,10 +72,20 @@ jobs:
 
       - name: Set package version from tag
         shell: bash
+        env:
+          APP_VERSION: ${{ steps.version.outputs.version }}
         run: |
-          VERSION="${{ steps.version.outputs.version }}"
-          sed -i.bak -E "0,/^version = \"[^\"]+\"/s//version = \"$VERSION\"/" Cargo.toml
-          rm -f Cargo.toml.bak
+          python3 - <<'PY'
+          import os, re
+          from pathlib import Path
+          version = os.environ["APP_VERSION"]
+          path = Path("Cargo.toml")
+          text = path.read_text()
+          updated, count = re.subn(r'(?m)^(version = ")[^"]+("$)', lambda m: m.group(1) + version + m.group(2), text, count=1)
+          if count != 1:
+              raise SystemExit("Could not update package version in Cargo.toml")
+          path.write_text(updated)
+          PY
           cargo update --workspace
 
       - name: Install Rust
@@ -104,11 +114,14 @@ jobs:
         shell: bash
         run: |
           find dist -maxdepth 1 -type f -print
-          test -n "$(find dist -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.deb' \) -print -quit)"
-          mkdir -p "release-assets/${{ matrix.label }}"
-          cp dist/* "release-assets/${{ matrix.label }}/"
-          find "release-assets/${{ matrix.label }}" -maxdepth 1 -type f -exec mv -t release-assets {} +
-          rmdir "release-assets/${{ matrix.label }}"
+          case "${{ matrix.formats }}" in
+            nsis) EXPECTED='*.exe' ;;
+            dmg) EXPECTED='*.dmg' ;;
+            deb) EXPECTED='*.deb' ;;
+          esac
+          test -n "$(find dist -maxdepth 1 -type f -name "$EXPECTED" -print -quit)"
+          mkdir -p release-assets
+          find dist -maxdepth 1 -type f -name "$EXPECTED" -exec cp {} release-assets/ \\;
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
