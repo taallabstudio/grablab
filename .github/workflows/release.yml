@@ -1,45 +1,98 @@
-name: Build installers
+name: Build and publish installers
 
 on:
   push:
-    tags: ["v*"]        # e.g. git tag v0.2.0 && git push origin v0.2.0
-  workflow_dispatch:     # or run it by hand from the Actions tab
+    tags:
+      - "v*"
+  workflow_dispatch:
     inputs:
       release_tag:
-        description: "Publish to the Releases tab with this tag (e.g. v0.2.0). Leave empty to only build."
+        description: "Existing or new version tag to publish (for example v0.3.1). Leave empty to build artifacts only."
         required: false
         default: ""
+      publish_release:
+        description: "Publish a GitHub Release after all builds pass"
+        type: boolean
+        required: true
+        default: false
 
 permissions:
   contents: write
 
+concurrency:
+  group: grab-lab-release-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   build:
+    name: Build ${{ matrix.label }}
     strategy:
-      fail-fast: false   # one platform failing does not stop the others
+      fail-fast: false
       matrix:
         include:
-          - { os: windows-latest, formats: nsis, label: windows }
-          - { os: macos-latest,   formats: dmg,  label: macos-apple-silicon }
-          - { os: macos-15-intel, formats: dmg,  label: macos-intel }
-          - { os: ubuntu-22.04,   formats: deb,  label: linux }
+          - os: windows-latest
+            formats: nsis
+            label: windows-x64
+          - os: macos-latest
+            formats: dmg
+            label: macos-arm64
+          - os: macos-15-intel
+            formats: dmg
+            label: macos-x64
+          - os: ubuntu-22.04
+            formats: deb
+            label: linux-x64
+
     runs-on: ${{ matrix.os }}
+
     steps:
-      - uses: actions/checkout@v4
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
-      - uses: dtolnay/rust-toolchain@stable
+      - name: Resolve release version
+        id: version
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME#v}"
+          elif [[ -n "${{ inputs.release_tag }}" ]]; then
+            VERSION="${{ inputs.release_tag }}"
+            VERSION="${VERSION#v}"
+          else
+            VERSION="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n1)"
+          fi
+          if [[ ! "$VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
+            echo "Invalid version: $VERSION" >&2
+            exit 1
+          fi
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          echo "Building Grab Lab $VERSION"
 
-      - uses: Swatinem/rust-cache@v2
+      - name: Set package version from tag
+        shell: bash
+        run: |
+          VERSION="${{ steps.version.outputs.version }}"
+          sed -i.bak -E "0,/^version = \"[^\"]+\"/s//version = \"$VERSION\"/" Cargo.toml
+          rm -f Cargo.toml.bak
+          cargo update --workspace
 
-      - name: Linux build dependencies
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust build cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libgtk-3-dev libasound2-dev libxkbcommon-dev libwayland-dev \
             libx11-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libgl1-mesa-dev
 
-      - name: Build the app
-        run: cargo build --release
+      - name: Build application
+        run: cargo build --release --locked
 
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
@@ -47,23 +100,140 @@ jobs:
       - name: Build installer
         run: cargo packager --release --formats ${{ matrix.formats }}
 
-      - uses: actions/upload-artifact@v4
+      - name: Verify installer output
+        shell: bash
+        run: |
+          find dist -maxdepth 1 -type f -print
+          test -n "$(find dist -maxdepth 1 -type f \( -name '*.exe' -o -name '*.dmg' -o -name '*.deb' \) -print -quit)"
+          mkdir -p "release-assets/${{ matrix.label }}"
+          cp dist/* "release-assets/${{ matrix.label }}/"
+          find "release-assets/${{ matrix.label }}" -maxdepth 1 -type f -exec mv -t release-assets {} +
+          rmdir "release-assets/${{ matrix.label }}"
+
+      - name: Upload installer artifact
+        uses: actions/upload-artifact@v4
         with:
           name: GrabLab-${{ matrix.label }}
-          path: dist/*
+          path: release-assets/*
           if-no-files-found: error
+          retention-days: 14
 
   release:
+    name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v') || inputs.release_tag != ''
+    if: >-
+      startsWith(github.ref, 'refs/tags/v') ||
+      (github.event_name == 'workflow_dispatch' && inputs.publish_release && inputs.release_tag != '')
     runs-on: ubuntu-latest
+
     steps:
-      - uses: actions/download-artifact@v4
+      - name: Checkout source and version history
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve release tag
+        id: release
+        shell: bash
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            TAG="${GITHUB_REF_NAME}"
+          else
+            TAG="${{ inputs.release_tag }}"
+          fi
+          TAG="${TAG#v}"
+          TAG="v$TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Download all platform installers
+        uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
-      - uses: softprops/action-gh-release@v2
+
+      - name: Validate release assets
+        shell: bash
+        run: |
+          echo "Release assets:"
+          find artifacts -maxdepth 1 -type f -printf '%f\n' | sort
+          test -n "$(find artifacts -maxdepth 1 -type f -name '*.exe' -print -quit)"
+          test -n "$(find artifacts -maxdepth 1 -type f -name '*.dmg' -print -quit)"
+          test -n "$(find artifacts -maxdepth 1 -type f -name '*.deb' -print -quit)"
+
+      - name: Generate detailed release report
+        shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.release.outputs.tag }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          PREVIOUS_TAG="$(git tag --list 'v*' --sort=-version:refname | grep -vx "$RELEASE_TAG" | head -n1 || true)"
+          if [[ -n "$PREVIOUS_TAG" ]]; then
+            RANGE="$PREVIOUS_TAG..$RELEASE_TAG"
+            git log --pretty=format:'- %s (%h)' "$RANGE" > /tmp/commits.txt
+            git diff --stat "$RANGE" > /tmp/stat.txt
+            git diff --name-status "$RANGE" > /tmp/files.txt
+          else
+            git log -n 30 --pretty=format:'- %s (%h)' HEAD > /tmp/commits.txt
+            git show --stat --oneline -1 > /tmp/stat.txt
+            git show --name-status --format='' -1 > /tmp/files.txt
+          fi
+
+          {
+            echo "# Grab Lab ${RELEASE_TAG}"
+            echo
+            echo "## Downloads"
+            echo
+            echo "| Platform | Installer |"
+            echo "|---|---|"
+            for file in artifacts/*; do
+              name="$(basename "$file")"
+              case "$name" in
+                *.exe) platform="Windows x64" ;;
+                *.dmg) platform="macOS (Intel / Apple Silicon)" ;;
+                *.deb) platform="Linux x64 (Debian / Ubuntu)" ;;
+                *) continue ;;
+              esac
+              echo "| $platform | `$name` |"
+            done
+            echo
+            echo "## Changes"
+            echo
+            cat /tmp/commits.txt
+            echo
+            echo "## Changed files"
+            echo
+            echo '~~~text'
+            cat /tmp/files.txt
+            echo '~~~'
+            echo
+            echo "## Change summary"
+            echo
+            echo '~~~text'
+            cat /tmp/stat.txt
+            echo '~~~'
+            echo
+            echo "## Installation notes"
+            echo
+            echo "- Windows: run the `.exe` installer."
+            echo "- macOS: open the `.dmg` and move Grab Lab to Applications. The macOS build is not signed/notarized unless signing secrets are configured."
+            echo "- Linux: install the `.deb` with `sudo apt install ./GrabLab*.deb`."
+            echo
+            echo "## Build information"
+            echo
+            echo "- Tag: ${RELEASE_TAG}"
+            echo "- Commit: ${GITHUB_SHA}"
+            echo "- Source: https://github.com/${REPOSITORY}"
+          } > CHANGELOG.md
+
+      - name: Publish release with installers and report
+        uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ inputs.release_tag || github.ref_name }}
-          files: artifacts/*
+          tag_name: ${{ steps.release.outputs.tag }}
+          target_commitish: ${{ github.sha }}
+          name: Grab Lab ${{ steps.release.outputs.tag }}
+          body_path: CHANGELOG.md
+          files: |
+            artifacts/*
+            CHANGELOG.md
           generate_release_notes: true
+          fail_on_unmatched_files: true
