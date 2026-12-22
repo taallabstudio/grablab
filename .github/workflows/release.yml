@@ -70,6 +70,9 @@ jobs:
           echo "version=$VERSION" >> "$GITHUB_OUTPUT"
           echo "Building Grab Lab $VERSION"
 
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Set package version from tag
         shell: bash
         env:
@@ -87,9 +90,6 @@ jobs:
           path.write_text(updated)
           PY
           cargo update --workspace
-
-      - name: Install Rust
-        uses: dtolnay/rust-toolchain@stable
 
       - name: Rust build cache
         uses: Swatinem/rust-cache@v2
