@@ -102,7 +102,7 @@ cargo packager --release --formats dmg    # macOS
 cargo packager --release --formats deb    # Linux
 ```
 
-The result is saved in `dist/`. Pushing a tag such as `v0.2.0` makes GitHub build all of them and attach them to a release (see `.github/workflows/release.yml`).
+The result is saved in `dist/`. Pushing a tag such as `v0.3.1` makes GitHub build the Windows, macOS (Intel and Apple Silicon), and Linux installers. After every build succeeds, the workflow publishes a GitHub Release with all installers and a generated `CHANGELOG.md` containing commits, changed files, and a change summary. For a manual build, use Actions → Build and publish installers; enable release publishing and provide a version tag to publish.
 
 ### Test the accuracy yourself
 
