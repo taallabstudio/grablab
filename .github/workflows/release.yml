@@ -107,6 +107,12 @@ jobs:
       - name: Install cargo-packager
         run: cargo install cargo-packager --locked
 
+      - name: Prepare clean installer output
+        shell: bash
+        run: |
+          rm -rf dist release-assets
+          mkdir -p release-assets
+
       - name: Build installer
         run: cargo packager --release --formats ${{ matrix.formats }}
 
@@ -120,8 +126,15 @@ jobs:
             deb) EXPECTED='*.deb' ;;
           esac
           test -n "$(find dist -maxdepth 1 -type f -name "$EXPECTED" -print -quit)"
-          mkdir -p release-assets
-          find dist -maxdepth 1 -type f -name "$EXPECTED" -exec cp {} release-assets/ \\;
+          shopt -s nullglob
+          matched=0
+          for file in dist/*; do
+            if [[ -f "$file" && "$file" == $EXPECTED ]]; then
+              cp "$file" release-assets/
+              matched=$((matched + 1))
+            fi
+          done
+          test "$matched" -gt 0
 
       - name: Upload installer artifact
         uses: actions/upload-artifact@v4
